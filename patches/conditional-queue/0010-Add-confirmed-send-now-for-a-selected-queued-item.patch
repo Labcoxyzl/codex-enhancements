@@ -1,0 +1,362 @@
+From 9e4dbef43429741ff08fc4441e016739b56c5325 Mon Sep 17 00:00:00 2001
+From: Labcoxyzl <70792091+Labcoxyzl@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:41:41 -0500
+Subject: [PATCH] Add confirmed send-now for a selected queued item
+
+Pressing s on a pending item in the queue manager asks Keep queued /
+Send now. Send now sets its trigger to the next turn, then moves it
+ahead of every pending item; in-flight and uncertain items keep their
+place. It is refused when it would jump the item that creates its
+destination thread. Mid-turn it runs after the current response.
+---
+ codex-rs/tui/src/app/queue_actions.rs         | 91 ++++++++++++++++++-
+ codex-rs/tui/src/app/queue_item_editor.rs     | 36 ++++++++
+ .../tui/src/app/queue_item_editor_tests.rs    | 47 ++++++++++
+ .../tui/src/bottom_pane/queue_manager_view.rs | 14 ++-
+ .../bottom_pane/queue_manager_view_tests.rs   | 16 ++++
+ ...anager_view__tests__queue_view_narrow.snap |  5 +-
+ ...ager_view__tests__queue_view_selected.snap |  4 +-
+ ...ce_queue__named_new_thread_queue_view.snap |  4 +-
+ 8 files changed, 209 insertions(+), 8 deletions(-)
+
+diff --git a/codex-rs/tui/src/app/queue_actions.rs b/codex-rs/tui/src/app/queue_actions.rs
+index 14805b03..a013b697 100644
+--- a/codex-rs/tui/src/app/queue_actions.rs
++++ b/codex-rs/tui/src/app/queue_actions.rs
+@@ -3,6 +3,7 @@
+ use super::App;
+ use super::queue_item_editor::converted_queue_action;
+ use super::queue_item_editor::edit_queue_item_from_editor;
++use super::queue_item_editor::send_now_order;
+ use super::queue_item_editor::service_queue_action_choices;
+ use crate::app_event::AppEvent;
+ use crate::app_event::ServiceQueueChange;
+@@ -140,6 +141,92 @@ impl App {
+             QueueViewOutput::Destination { id } => {
+                 self.show_service_queue_destination_choices(thread_id, id);
+             }
++            QueueViewOutput::SendNow { id } => {
++                let Some(position) = self
++                    .chat_widget
++                    .service_queue_items()
++                    .iter()
++                    .find(|item| item.id == id)
++                    .map(|item| item.position)
++                else {
++                    return;
++                };
++                let action: SelectionAction = Box::new(move |tx| {
++                    tx.send(AppEvent::ServiceQueueViewOutput {
++                        thread_id,
++                        output: QueueViewOutput::ConfirmSendNow { id: id.clone() },
++                    });
++                });
++                self.chat_widget.show_selection_view(SelectionViewParams {
++                    title: Some(format!(
++                        "Send item {} now? It skips its trigger and the pending items ahead (after the current response if busy).",
++                        position + 1
++                    )),
++                    items: vec![
++                        SelectionItem {
++                            name: "Keep queued".into(),
++                            actions: vec![Box::new(|_| {})],
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                        SelectionItem {
++                            name: "Send now".into(),
++                            actions: vec![action],
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                    ],
++                    ..Default::default()
++                });
++            }
++            QueueViewOutput::ConfirmSendNow { id } => {
++                let items = self.chat_widget.service_queue_items().to_vec();
++                let order = match send_now_order(&items, &id) {
++                    Ok(order) => order,
++                    Err(reason) => {
++                        self.chat_widget.add_error_message(reason);
++                        return;
++                    }
++                };
++                let Some(item) = items.into_iter().find(|item| item.id == id) else {
++                    return;
++                };
++                // Trigger first: the reorder re-validates references the old trigger may hold.
++                if item.trigger != QueueTrigger::NextTurn {
++                    let input = item.input.clone();
++                    if !self
++                        .update_service_queue_item(
++                            app_server,
++                            thread_id,
++                            item,
++                            input,
++                            None,
++                            Some(QueueTrigger::NextTurn),
++                            None,
++                        )
++                        .await
++                    {
++                        return;
++                    }
++                }
++                let request_id = app_server.next_request_id();
++                let result: Result<ThreadQueueReorderResponse, _> = app_server
++                    .request_handle()
++                    .request_typed(ClientRequest::ThreadQueueReorder {
++                        request_id,
++                        params: ThreadQueueReorderParams {
++                            thread_id: thread_id.to_string(),
++                            queued_submission_ids: order,
++                        },
++                    })
++                    .await;
++                if let Err(error) = result {
++                    self.chat_widget
++                        .add_error_message(format!("Could not move the item ahead: {error}"));
++                }
++                self.refresh_service_queue(app_server, thread_id, false)
++                    .await;
++            }
+             QueueViewOutput::RecheckLocal {
+                 client_user_message_id,
+             } => {
+@@ -566,7 +653,7 @@ impl App {
+         action: Option<QueueAction>,
+         trigger: Option<codex_app_server_protocol::QueueTrigger>,
+         destination: Option<codex_app_server_protocol::QueueDestination>,
+-    ) {
++    ) -> bool {
+         let request_id = app_server.next_request_id();
+         let result: Result<ThreadQueueUpdateResponse, _> = app_server
+             .request_handle()
+@@ -583,12 +670,14 @@ impl App {
+                 },
+             })
+             .await;
++        let updated = result.is_ok();
+         if let Err(error) = result {
+             self.chat_widget
+                 .add_error_message(format!("Could not update queue item: {error}"));
+         }
+         self.refresh_service_queue(app_server, thread_id, false)
+             .await;
++        updated
+     }
+ 
+     pub(super) async fn claim_service_queue_ui(
+diff --git a/codex-rs/tui/src/app/queue_item_editor.rs b/codex-rs/tui/src/app/queue_item_editor.rs
+index b1ab6529..08ab4573 100644
+--- a/codex-rs/tui/src/app/queue_item_editor.rs
++++ b/codex-rs/tui/src/app/queue_item_editor.rs
+@@ -3,6 +3,7 @@
+ use crate::app_event::ServiceQueueChange;
+ use codex_app_server_protocol::QueueAction;
+ use codex_app_server_protocol::QueueDestination;
++use codex_app_server_protocol::QueueItemState;
+ use codex_app_server_protocol::QueuedSubmission;
+ use codex_app_server_protocol::UserInput;
+ 
+@@ -305,6 +306,41 @@ fn has_mention_token(text: &str, token: &str) -> bool {
+     })
+ }
+ 
++/// Send now: the active order with `id` ahead of every pending item. In-flight and uncertain
++/// items keep their place. Refuses to jump the item that creates this item's thread.
++pub(super) fn send_now_order(items: &[QueuedSubmission], id: &str) -> Result<Vec<String>, String> {
++    let mut active: Vec<&QueuedSubmission> = items
++        .iter()
++        .filter(|item| {
++            !matches!(
++                item.state,
++                QueueItemState::Completed | QueueItemState::Canceled
++            )
++        })
++        .collect();
++    let from = active
++        .iter()
++        .position(|item| item.id == id)
++        .ok_or_else(|| "Queue item was removed.".to_string())?;
++    if active[from].state != QueueItemState::Pending {
++        return Err("Only pending items can be sent now.".to_string());
++    }
++    let to = active
++        .iter()
++        .position(|item| item.state == QueueItemState::Pending)
++        .unwrap_or(from);
++    if let QueueDestination::CreatedThread { queued_item_id } = &active[from].destination
++        && active[to..from]
++            .iter()
++            .any(|item| &item.id == queued_item_id)
++    {
++        return Err("Send the item that creates its thread first.".to_string());
++    }
++    let moved = active.remove(from);
++    active.insert(to, moved);
++    Ok(active.into_iter().map(|item| item.id.clone()).collect())
++}
++
+ #[cfg(test)]
+ #[path = "queue_item_editor_tests.rs"]
+ mod tests;
+diff --git a/codex-rs/tui/src/app/queue_item_editor_tests.rs b/codex-rs/tui/src/app/queue_item_editor_tests.rs
+index a6ce36f3..d06d730e 100644
+--- a/codex-rs/tui/src/app/queue_item_editor_tests.rs
++++ b/codex-rs/tui/src/app/queue_item_editor_tests.rs
+@@ -637,3 +637,50 @@ fn removing_image_markers_from_queued_goal_removes_images_from_update() {
+             .any(|(name, reason)| name == "Set or replace goal" && reason.contains("attachments"))
+     );
+ }
++
++fn queued(id: &str, state: QueueItemState, destination: QueueDestination) -> QueuedSubmission {
++    QueuedSubmission {
++        id: id.into(),
++        input: Vec::new(),
++        client_user_message_id: id.into(),
++        trigger: QueueTrigger::NextTurn,
++        action: QueueAction::Prompt,
++        destination,
++        state,
++        revision: 0,
++        position: 0,
++        created_goal_id: None,
++        created_thread_id: None,
++    }
++}
++
++#[test]
++fn send_now_jumps_pending_items_but_not_in_flight_ones() {
++    let here = || QueueDestination::SourceThread;
++    let items = vec![
++        queued("done", QueueItemState::Completed, here()),
++        queued("u", QueueItemState::Uncertain, here()),
++        queued("a", QueueItemState::Pending, here()),
++        queued("b", QueueItemState::Pending, here()),
++    ];
++    assert_eq!(send_now_order(&items, "b").unwrap(), ["u", "b", "a"]);
++    assert!(send_now_order(&items, "u").is_err());
++    let chained = vec![
++        queued(
++            "t",
++            QueueItemState::Pending,
++            QueueDestination::NewThread { name: None },
++        ),
++        queued(
++            "x",
++            QueueItemState::Pending,
++            QueueDestination::CreatedThread {
++                queued_item_id: "t".into(),
++            },
++        ),
++    ];
++    assert_eq!(
++        send_now_order(&chained, "x").unwrap_err(),
++        "Send the item that creates its thread first."
++    );
++}
+diff --git a/codex-rs/tui/src/bottom_pane/queue_manager_view.rs b/codex-rs/tui/src/bottom_pane/queue_manager_view.rs
+index b6fd1282..334ec06d 100644
+--- a/codex-rs/tui/src/bottom_pane/queue_manager_view.rs
++++ b/codex-rs/tui/src/bottom_pane/queue_manager_view.rs
+@@ -54,6 +54,8 @@ pub(crate) enum QueueViewOutput {
+     Trigger { id: String },
+     Action { id: String },
+     Destination { id: String },
++    SendNow { id: String },
++    ConfirmSendNow { id: String },
+     Reorder { id: String, to_index: usize },
+     Cancel { id: String },
+     RecheckLocal { client_user_message_id: String },
+@@ -260,7 +262,7 @@ impl QueueManagerView {
+                 spans.push("/".into());
+             }
+             spans.push(key_hint::plain(KeyCode::Char('e')).into());
+-            spans.push(" text · t trigger · a action · n destination · ".into());
++            spans.push(" text · t trigger · a action · n destination · s send now · ".into());
+             spans.push(key_hint::ctrl(KeyCode::Up).into());
+             spans.push("/".into());
+             spans.push(key_hint::ctrl(KeyCode::Down).into());
+@@ -350,6 +352,16 @@ impl BottomPaneView for QueueManagerView {
+                     });
+                 }
+             }
++            (KeyCode::Char('s'), KeyModifiers::NONE) => {
++                if let Some(item) = self
++                    .selected_item()
++                    .filter(|item| !item.local_unconfirmed && item.state == QueueItemState::Pending)
++                {
++                    self.send(QueueViewOutput::SendNow {
++                        id: item.id.clone(),
++                    });
++                }
++            }
+             (KeyCode::Char('d') | KeyCode::Delete, KeyModifiers::NONE) => {
+                 if let Some(item) = self.selected_item() {
+                     if item.local_unconfirmed {
+diff --git a/codex-rs/tui/src/bottom_pane/queue_manager_view_tests.rs b/codex-rs/tui/src/bottom_pane/queue_manager_view_tests.rs
+index d64347d2..4e908405 100644
+--- a/codex-rs/tui/src/bottom_pane/queue_manager_view_tests.rs
++++ b/codex-rs/tui/src/bottom_pane/queue_manager_view_tests.rs
+@@ -292,3 +292,19 @@ fn local_recovery_selection_and_service_indices_remain_distinct() {
+     );
+     assert!(rx.try_recv().is_err());
+ }
++
++#[test]
++fn send_now_is_offered_for_pending_items_only() {
++    let (mut view, mut rx) = view(vec![
++        item("a", "A", QueueItemState::Uncertain),
++        item("b", "B", QueueItemState::Pending),
++    ]);
++    view.handle_key_event(KeyCode::Char('s').into());
++    assert!(rx.try_recv().is_err());
++    view.select_latest();
++    view.handle_key_event(KeyCode::Char('s').into());
++    assert_eq!(
++        rx.try_recv().unwrap(),
++        QueueViewOutput::SendNow { id: "b".into() }
++    );
++}
+diff --git a/codex-rs/tui/src/bottom_pane/snapshots/codex_tui__bottom_pane__queue_manager_view__tests__queue_view_narrow.snap b/codex-rs/tui/src/bottom_pane/snapshots/codex_tui__bottom_pane__queue_manager_view__tests__queue_view_narrow.snap
+index 8dc0f618..aa286d0b 100644
+--- a/codex-rs/tui/src/bottom_pane/snapshots/codex_tui__bottom_pane__queue_manager_view__tests__queue_view_narrow.snap
++++ b/codex-rs/tui/src/bottom_pane/snapshots/codex_tui__bottom_pane__queue_manager_view__tests__queue_view_narrow.snap
+@@ -16,5 +16,6 @@ expression: "render(&view, 34)"
+ 
+   ↑/↓ select · enter/e text · t
+   trigger · a action · n
+-  destination · ⌃↑/⌃↓ move · del
+-  cancel · esc close
++  destination · s send now · ⌃↑/
++  ⌃↓ move · del cancel · esc
++  close
+diff --git a/codex-rs/tui/src/bottom_pane/snapshots/codex_tui__bottom_pane__queue_manager_view__tests__queue_view_selected.snap b/codex-rs/tui/src/bottom_pane/snapshots/codex_tui__bottom_pane__queue_manager_view__tests__queue_view_selected.snap
+index b0e1f858..50efc057 100644
+--- a/codex-rs/tui/src/bottom_pane/snapshots/codex_tui__bottom_pane__queue_manager_view__tests__queue_view_selected.snap
++++ b/codex-rs/tui/src/bottom_pane/snapshots/codex_tui__bottom_pane__queue_manager_view__tests__queue_view_selected.snap
+@@ -14,5 +14,5 @@ expression: "render(&view, 72)"
+   Destination: Current thread
+   State: pending
+ 
+-  ↑/↓ select · enter/e text · t trigger · a action · n destination ·
+-  ⌃↑/⌃↓ move · del cancel · esc close
++  ↑/↓ select · enter/e text · t trigger · a action · n destination · s
++  send now · ⌃↑/⌃↓ move · del cancel · esc close
+diff --git a/codex-rs/tui/src/chatwidget/tests/snapshots/codex_tui__chatwidget__tests__service_queue__named_new_thread_queue_view.snap b/codex-rs/tui/src/chatwidget/tests/snapshots/codex_tui__chatwidget__tests__service_queue__named_new_thread_queue_view.snap
+index f389b04f..89988524 100644
+--- a/codex-rs/tui/src/chatwidget/tests/snapshots/codex_tui__chatwidget__tests__service_queue__named_new_thread_queue_view.snap
++++ b/codex-rs/tui/src/chatwidget/tests/snapshots/codex_tui__chatwidget__tests__service_queue__named_new_thread_queue_view.snap
+@@ -12,5 +12,5 @@ expression: "helpers::render_bottom_popup(&chat, 80)"
+   Destination: new thread (Implementation)
+   State: pending
+ 
+-  ↑/↓ select · enter/e text · t trigger · a action · n destination · ⌃↑/⌃↓
+-  move · del cancel · esc close
++  ↑/↓ select · enter/e text · t trigger · a action · n destination · s send
++  now · ⌃↑/⌃↓ move · del cancel · esc close
+-- 
+2.43.0
+

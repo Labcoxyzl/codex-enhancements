@@ -17,6 +17,7 @@ Queue prompts or goals, choose when they run, and send them to the current threa
 | `a` | Choose prompt, goal, or a supported TUI command |
 | Ctrl+↑ / ↓ or Shift+↑ / ↓ | Reorder a pending entry |
 | Delete | Cancel an entry |
+| `s` | Send the selected pending entry now, after a confirmation; it skips its trigger and moves ahead of other pending entries |
 | Esc | Close the queue |
 
 Triggers include after a response, after the latest response, after the current goal completes, or after an earlier queued goal completes. Destinations include the current thread, a new thread with an optional name, or a thread created by an earlier entry.

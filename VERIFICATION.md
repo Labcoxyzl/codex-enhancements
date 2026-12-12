@@ -32,6 +32,14 @@ The implementation logs record the regression failing without the fix and passin
 
 Fresh replay of all nine patches onto the pinned 0.163.0 base passed in both repositories and produced tree `adae3f6632bcaefe052639a40f0ebe6ee7adab74`. Both changed Rust files match the installed fix’s source byte for byte. Patch application and repository whitespace checks passed.
 
+## Send now
+
+Patch 10 (source commit `9e4dbef4`) adds `s` to the queue manager: after a Keep queued / Send now confirmation, the selected pending entry's trigger becomes the next turn and it moves ahead of every other pending entry. In-flight and uncertain entries keep their place, and the move is refused when it would jump the entry that creates its destination thread.
+
+All 209 queue tests in the TUI crate passed with `RUST_MIN_STACK=8388608` (the CI value), including two new tests: the key is offered only for pending entries, and the ordering keeps in-flight and uncertain entries in place and refuses to jump a thread-creating entry. Three queue-manager snapshots were updated; the footer hint is their only change. Fresh replay of all ten patches onto the pinned 0.163.0 base applied cleanly and produced tree `c0863c3d0dec1f22340f941c69c9c49e91e3a6e1`; whitespace checks passed.
+
+A release package built from the patched tree (reusing the vendored `bwrap` from an earlier package; the tree also held unrelated uncommitted local changes) passed one live terminal run: during a 45-second shell command, two prompts were queued, and the second was sent now through the confirmation. It moved to the head, waited for the running turn, and ran before the first. Full workspace suites were not rerun.
+
 ## Recent sorting
 
 Patch 7 adds Recent grouping (source commit `9c7ad291`). All 81 Agents tests passed with retries disabled, covering timestamp fallback and ties, pins, keyboard navigation, selection after refresh, saved settings, search, archive/delete, hide, and external removals. The Recent rendering snapshot was reviewed; the existing hide-selection snapshot was extended with the new mode’s rows after an initial 80/81 run.
